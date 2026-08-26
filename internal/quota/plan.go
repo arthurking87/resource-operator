@@ -10,6 +10,87 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 )
 
+type grower struct {
+	name string
+	need float64
+}
+
+type reclaimer struct {
+	name        string
+	reclaimable float64
+}
+
+// classifyNamespace decides whether ns is a growth candidate (usage ratio at
+// or above the high threshold) or a reclaim candidate (at or below the low
+// threshold) for one resource dimension. At most one of the two return
+// values is non-nil; both are nil when ns is untouched for this dimension.
+func classifyNamespace(ns NamespaceState, res corev1.ResourceName, cfg Config) (*grower, *reclaimer) {
+	hardQ, ok := ns.Hard[res]
+	if !ok {
+		return nil, nil
+	}
+	hard := QuantityToFloat64(hardQ)
+	if hard <= 0 {
+		return nil, nil
+	}
+	used := 0.0
+	if u, ok := ns.Used[res]; ok {
+		used = QuantityToFloat64(u)
+	}
+	ratio := used / hard
+
+	switch {
+	case ratio >= cfg.HighThreshold:
+		targetHard := used / cfg.HighThreshold
+		if need := targetHard - hard; need > 0 {
+			return &grower{ns.Name, need}, nil
+		}
+	case ratio <= cfg.LowThreshold:
+		floor := used // never reclaim below current usage
+		if f, ok := ns.Floor[res]; ok {
+			if fv := QuantityToFloat64(f); fv > floor {
+				floor = fv
+			}
+		}
+		if reclaimable := hard - floor; reclaimable > 0 {
+			return nil, &reclaimer{ns.Name, reclaimable}
+		}
+	}
+	return nil, nil
+}
+
+// applyGrowth grants each grower its share of need, scaled by satisfaction,
+// via set.
+func applyGrowth(growers []grower, satisfaction float64, res corev1.ResourceName, nsByName map[string]NamespaceState, set func(string, corev1.ResourceName, float64, string)) {
+	for _, g := range growers {
+		grant := g.need * satisfaction
+		if grant <= 0 {
+			continue
+		}
+		origHard := QuantityToFloat64(nsByName[g.name].Hard[res])
+		reason := fmt.Sprintf("%s usage crossed high threshold, granted %.3f more (%.0f%% of requested growth)", res, grant, satisfaction*100)
+		set(g.name, res, origHard+grant, reason)
+	}
+}
+
+// applyReclaim takes from each reclaimer proportionally to its reclaimable
+// amount, via set, until fromReclaim total has been recovered.
+func applyReclaim(reclaimers []reclaimer, totalReclaimable, fromReclaim float64, res corev1.ResourceName, nsByName map[string]NamespaceState, set func(string, corev1.ResourceName, float64, string)) {
+	if totalReclaimable <= 0 || fromReclaim <= 0 {
+		return
+	}
+	reclaimRatio := fromReclaim / totalReclaimable
+	for _, r := range reclaimers {
+		take := r.reclaimable * reclaimRatio
+		if take <= 0 {
+			continue
+		}
+		origHard := QuantityToFloat64(nsByName[r.name].Hard[res])
+		reason := fmt.Sprintf("%s reclaimed %.3f to help fund another namespace's growth", res, take)
+		set(r.name, res, origHard-take, reason)
+	}
+}
+
 func ComputePlan(state State, cfg Config) Plan {
 	nsByName := map[string]NamespaceState{}
 	for _, ns := range state.Namespaces {
@@ -50,48 +131,15 @@ func ComputePlan(state State, cfg Config) Plan {
 			buffer = 0
 		}
 
-		type grower struct {
-			name string
-			need float64
-		}
-		type reclaimer struct {
-			name        string
-			reclaimable float64
-		}
 		var growers []grower
 		var reclaimers []reclaimer
-
 		for _, ns := range state.Namespaces {
-			hardQ, ok := ns.Hard[res]
-			if !ok {
-				continue
+			g, r := classifyNamespace(ns, res, cfg)
+			if g != nil {
+				growers = append(growers, *g)
 			}
-			hard := QuantityToFloat64(hardQ)
-			if hard <= 0 {
-				continue
-			}
-			used := 0.0
-			if u, ok := ns.Used[res]; ok {
-				used = QuantityToFloat64(u)
-			}
-			ratio := used / hard
-
-			switch {
-			case ratio >= cfg.HighThreshold:
-				targetHard := used / cfg.HighThreshold
-				if need := targetHard - hard; need > 0 {
-					growers = append(growers, grower{ns.Name, need})
-				}
-			case ratio <= cfg.LowThreshold:
-				floor := used // never reclaim below current usage
-				if f, ok := ns.Floor[res]; ok {
-					if fv := QuantityToFloat64(f); fv > floor {
-						floor = fv
-					}
-				}
-				if reclaimable := hard - floor; reclaimable > 0 {
-					reclaimers = append(reclaimers, reclaimer{ns.Name, reclaimable})
-				}
+			if r != nil {
+				reclaimers = append(reclaimers, *r)
 			}
 		}
 
@@ -142,28 +190,8 @@ func ComputePlan(state State, cfg Config) Plan {
 			warnings = append(warnings, fmt.Sprintf("%s: growth demand only %.0f%% satisfied", res, satisfaction*100))
 		}
 
-		for _, g := range growers {
-			grant := g.need * satisfaction
-			if grant <= 0 {
-				continue
-			}
-			origHard := QuantityToFloat64(nsByName[g.name].Hard[res])
-			reason := fmt.Sprintf("%s usage crossed high threshold, granted %.3f more (%.0f%% of requested growth)", res, grant, satisfaction*100)
-			set(g.name, res, origHard+grant, reason)
-		}
-
-		if totalReclaimable > 0 && fromReclaim > 0 {
-			reclaimRatio := fromReclaim / totalReclaimable
-			for _, r := range reclaimers {
-				take := r.reclaimable * reclaimRatio
-				if take <= 0 {
-					continue
-				}
-				origHard := QuantityToFloat64(nsByName[r.name].Hard[res])
-				reason := fmt.Sprintf("%s reclaimed %.3f to help fund another namespace's growth", res, take)
-				set(r.name, res, origHard-take, reason)
-			}
-		}
+		applyGrowth(growers, satisfaction, res, nsByName, set)
+		applyReclaim(reclaimers, totalReclaimable, fromReclaim, res, nsByName, set)
 	}
 
 	slices.Sort(order)
