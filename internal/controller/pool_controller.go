@@ -10,7 +10,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"resource-operator/internal/metrics"
@@ -160,4 +162,18 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		return reconcile.Result{}, errors.Join(errs...)
 	}
 	return reconcile.Result{}, nil
+}
+
+func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	mapToGlobal := func(_ context.Context, _ client.Object) []reconcile.Request {
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: globalReconcileName}}}
+	}
+
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("pool").
+		Watches(&corev1.ResourceQuota{}, handler.EnqueueRequestsFromMapFunc(mapToGlobal)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(mapToGlobal)).
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(mapToGlobal)).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: 1}).
+		Complete(r)
 }
