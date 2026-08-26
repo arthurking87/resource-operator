@@ -17,15 +17,15 @@ func TestResolveFloor_UsesAnnotationWhenPresent(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-a",
 			Annotations: map[string]string{
-				minFloorAnnotationPrefix + "requests.cpu": "500m",
+				minFloorAnnotationPrefix + testRequestsCPU: "500m",
 			},
 		},
 	}
-	hard := map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2")}
+	hard := map[corev1.ResourceName]resource.Quantity{testRequestsCPU: resource.MustParse("2")}
 
 	floor := resolveFloor(logr.Discard(), ns, hard, 0.1)
 
-	got := quota.QuantityToFloat64(floor["requests.cpu"])
+	got := quota.QuantityToFloat64(floor[testRequestsCPU])
 	if got < 0.499 || got > 0.501 {
 		t.Fatalf("got %v want 0.5 (from annotation)", got)
 	}
@@ -33,11 +33,11 @@ func TestResolveFloor_UsesAnnotationWhenPresent(t *testing.T) {
 
 func TestResolveFloor_FallsBackToDefaultRatio(t *testing.T) {
 	ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-b"}}
-	hard := map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2")}
+	hard := map[corev1.ResourceName]resource.Quantity{testRequestsCPU: resource.MustParse("2")}
 
 	floor := resolveFloor(logr.Discard(), ns, hard, 0.1)
 
-	got := quota.QuantityToFloat64(floor["requests.cpu"])
+	got := quota.QuantityToFloat64(floor[testRequestsCPU])
 	if got < 0.199 || got > 0.201 {
 		t.Fatalf("got %v want 0.2 (2 * 0.1 default ratio)", got)
 	}
@@ -48,17 +48,17 @@ func TestResolveFloor_UnparseableAnnotationFallsBackToDefaultRatio(t *testing.T)
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "team-c",
 			Annotations: map[string]string{
-				minFloorAnnotationPrefix + "requests.cpu": "not-a-quantity",
+				minFloorAnnotationPrefix + testRequestsCPU: "not-a-quantity",
 			},
 		},
 	}
-	hard := map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2")}
+	hard := map[corev1.ResourceName]resource.Quantity{testRequestsCPU: resource.MustParse("2")}
 
 	// A typo in one override must not drop the namespace out of management;
 	// it falls back to the default ratio (and is logged, see resolveFloor).
 	floor := resolveFloor(logr.Discard(), ns, hard, 0.1)
 
-	got := quota.QuantityToFloat64(floor["requests.cpu"])
+	got := quota.QuantityToFloat64(floor[testRequestsCPU])
 	if got < 0.199 || got > 0.201 {
 		t.Fatalf("got %v want 0.2 (2 * 0.1 default ratio)", got)
 	}

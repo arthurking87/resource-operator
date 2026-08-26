@@ -24,6 +24,16 @@ import (
 // is exactly the point of the field replacing a package-level constant.
 const testConfigNamespace = "resource-operator-system"
 
+const (
+	// testRequestsCPU is untyped so it converts implicitly both as a
+	// corev1.ResourceName map key and as a string in concatenations (e.g.
+	// minFloorAnnotationPrefix + testRequestsCPU in state_test.go).
+	testRequestsCPU       = "requests.cpu"
+	testManagedLabelKey   = "resource-operator/managed"
+	testManagedLabelValue = "true"
+	testComputeQuotaName  = "compute"
+)
+
 // eventBufferSize is deliberately generous. record.FakeRecorder sends on an
 // unbuffered-beyond-its-size channel and BLOCKS once full, which would hang
 // Reconcile rather than fail a test. Namespaces deleted by mustCreate's
@@ -143,37 +153,12 @@ func mustCreateOrUpdate(t *testing.T, obj client.Object, mutate func(client.Obje
 	}
 }
 
-func setupBaseFixtures(t *testing.T, configYAML string) {
-	t.Helper()
-
-	mustCreateOrUpdate(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testConfigNamespace}}, func(client.Object) {})
-
-	mustCreateOrUpdate(t,
-		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: ConfigMapName, Namespace: testConfigNamespace},
-			Data:       map[string]string{poolconfig.ConfigMapKey: configYAML},
-		},
-		func(o client.Object) {
-			o.(*corev1.ConfigMap).Data = map[string]string{poolconfig.ConfigMapKey: configYAML}
-		},
-	)
-
-	mustCreateOrUpdate(t,
-		&corev1.ResourceQuota{
-			ObjectMeta: metav1.ObjectMeta{Name: "cluster-pool", Namespace: testConfigNamespace},
-			Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
-				"requests.cpu": resource.MustParse("10"),
-			}},
-		},
-		func(o client.Object) {
-			o.(*corev1.ResourceQuota).Spec.Hard = corev1.ResourceList{"requests.cpu": resource.MustParse("10")}
-		},
-	)
-}
-
-func TestReconcile_GrowsFromBuffer(t *testing.T) {
-	configYAML := `
-managedLabelKey: "resource-operator/managed"
+// standardConfigYAML is the pool config every setupBaseFixtures caller needs:
+// a real, working pool ("cluster-pool"). Tests that need a broken pool
+// reference (e.g. TestReconcile_MissingPoolQuotaReturnsError) build their own
+// YAML inline instead of calling setupBaseFixtures.
+const standardConfigYAML = `
+managedLabelKey: "` + testManagedLabelKey + `"
 poolNamespace: "` + testConfigNamespace + `"
 poolQuotaName: "cluster-pool"
 resources: ["requests.cpu"]
@@ -181,23 +166,53 @@ highThreshold: "0.9"
 lowThreshold: "0.3"
 defaultMinFloorRatio: "0.1"
 `
-	setupBaseFixtures(t, configYAML)
+
+func setupBaseFixtures(t *testing.T) {
+	t.Helper()
+
+	mustCreateOrUpdate(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testConfigNamespace}}, func(client.Object) {})
+
+	mustCreateOrUpdate(t,
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: ConfigMapName, Namespace: testConfigNamespace},
+			Data:       map[string]string{poolconfig.ConfigMapKey: standardConfigYAML},
+		},
+		func(o client.Object) {
+			o.(*corev1.ConfigMap).Data = map[string]string{poolconfig.ConfigMapKey: standardConfigYAML}
+		},
+	)
+
+	mustCreateOrUpdate(t,
+		&corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster-pool", Namespace: testConfigNamespace},
+			Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+				testRequestsCPU: resource.MustParse("10"),
+			}},
+		},
+		func(o client.Object) {
+			o.(*corev1.ResourceQuota).Spec.Hard = corev1.ResourceList{testRequestsCPU: resource.MustParse("10")}
+		},
+	)
+}
+
+func TestReconcile_GrowsFromBuffer(t *testing.T) {
+	setupBaseFixtures(t)
 	ctx := context.Background()
 
 	teamA := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		GenerateName: "team-a-growth-",
-		Labels:       map[string]string{"resource-operator/managed": "true"},
+		Labels:       map[string]string{testManagedLabelKey: testManagedLabelValue},
 	}}
 	mustCreate(t, teamA)
 
 	rq := &corev1.ResourceQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: teamA.Name},
-		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")}},
+		ObjectMeta: metav1.ObjectMeta{Name: testComputeQuotaName, Namespace: teamA.Name},
+		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("2")}},
 	}
 	mustCreate(t, rq)
 	rq.Status = corev1.ResourceQuotaStatus{
-		Used: corev1.ResourceList{"requests.cpu": resource.MustParse("1.9")},
-		Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")},
+		Used: corev1.ResourceList{testRequestsCPU: resource.MustParse("1.9")},
+		Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("2")},
 	}
 	if err := k8sClient.Status().Update(ctx, rq); err != nil {
 		t.Fatalf("updating status: %v", err)
@@ -205,16 +220,16 @@ defaultMinFloorRatio: "0.1"
 
 	rec := newFakeRecorder()
 	r := newTestReconciler(rec)
-	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: globalReconcileName}}); err != nil {
 		t.Fatalf("reconcile error: %v", err)
 	}
 	events := drainEvents(t, rec)
 
 	var updated corev1.ResourceQuota
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "compute", Namespace: teamA.Name}, &updated); err != nil {
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: testComputeQuotaName, Namespace: teamA.Name}, &updated); err != nil {
 		t.Fatalf("getting updated RQ: %v", err)
 	}
-	newHard := updated.Spec.Hard["requests.cpu"]
+	newHard := updated.Spec.Hard[testRequestsCPU]
 	if newHard.AsApproximateFloat64() <= 2.0 {
 		t.Fatalf("expected requests.cpu hard to grow above 2, got %v", newHard.String())
 	}
@@ -237,58 +252,49 @@ defaultMinFloorRatio: "0.1"
 // Before the fix this re-issued an identical Patch, Reallocated Event, and
 // ReallocationsTotal increment on every single reconcile, forever.
 func TestReconcile_SuppressesNoOpAdjustment(t *testing.T) {
-	configYAML := `
-managedLabelKey: "resource-operator/managed"
-poolNamespace: "` + testConfigNamespace + `"
-poolQuotaName: "cluster-pool"
-resources: ["requests.cpu"]
-highThreshold: "0.9"
-lowThreshold: "0.3"
-defaultMinFloorRatio: "0.1"
-`
-	setupBaseFixtures(t, configYAML)
+	setupBaseFixtures(t)
 	ctx := context.Background()
 
 	parkedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		GenerateName: "parked-ns-",
-		Labels:       map[string]string{"resource-operator/managed": "true"},
+		Labels:       map[string]string{testManagedLabelKey: testManagedLabelValue},
 	}}
 	mustCreate(t, parkedNS)
 
 	rq := &corev1.ResourceQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: parkedNS.Name},
-		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2111m")}},
+		ObjectMeta: metav1.ObjectMeta{Name: testComputeQuotaName, Namespace: parkedNS.Name},
+		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("2111m")}},
 	}
 	mustCreate(t, rq)
 	rq.Status = corev1.ResourceQuotaStatus{
-		Used: corev1.ResourceList{"requests.cpu": resource.MustParse("1900m")},
-		Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2111m")},
+		Used: corev1.ResourceList{testRequestsCPU: resource.MustParse("1900m")},
+		Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("2111m")},
 	}
 	if err := k8sClient.Status().Update(ctx, rq); err != nil {
 		t.Fatalf("updating status: %v", err)
 	}
 
 	var before corev1.ResourceQuota
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "compute", Namespace: parkedNS.Name}, &before); err != nil {
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: testComputeQuotaName, Namespace: parkedNS.Name}, &before); err != nil {
 		t.Fatalf("getting RQ before reconcile: %v", err)
 	}
 
 	rec := newFakeRecorder()
 	r := newTestReconciler(rec)
-	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: globalReconcileName}}); err != nil {
 		t.Fatalf("reconcile error: %v", err)
 	}
 	events := drainEvents(t, rec)
 
 	var after corev1.ResourceQuota
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "compute", Namespace: parkedNS.Name}, &after); err != nil {
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: testComputeQuotaName, Namespace: parkedNS.Name}, &after); err != nil {
 		t.Fatalf("getting RQ after reconcile: %v", err)
 	}
 
 	// An unchanged resourceVersion is direct evidence no Patch was issued —
 	// a stronger claim than merely observing the value is the same.
 	if after.ResourceVersion != before.ResourceVersion {
-		afterHard := after.Spec.Hard["requests.cpu"]
+		afterHard := after.Spec.Hard[testRequestsCPU]
 		t.Fatalf("expected no Patch for a no-op adjustment, but resourceVersion moved %s -> %s (hard is now %v)",
 			before.ResourceVersion, after.ResourceVersion, afterHard.String())
 	}
@@ -305,22 +311,13 @@ defaultMinFloorRatio: "0.1"
 // ResourceQuota, and anything else is skipped for the round with a Warning
 // Event rather than failing the whole reconcile.
 func TestReconcile_SkipsNamespacesWithUnexpectedQuotaCount(t *testing.T) {
-	configYAML := `
-managedLabelKey: "resource-operator/managed"
-poolNamespace: "` + testConfigNamespace + `"
-poolQuotaName: "cluster-pool"
-resources: ["requests.cpu"]
-highThreshold: "0.9"
-lowThreshold: "0.3"
-defaultMinFloorRatio: "0.1"
-`
-	setupBaseFixtures(t, configYAML)
+	setupBaseFixtures(t)
 	ctx := context.Background()
 
 	// Zero ResourceQuotas.
 	emptyNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		GenerateName: "no-quota-ns-",
-		Labels:       map[string]string{"resource-operator/managed": "true"},
+		Labels:       map[string]string{testManagedLabelKey: testManagedLabelValue},
 	}}
 	mustCreate(t, emptyNS)
 
@@ -328,19 +325,19 @@ defaultMinFloorRatio: "0.1"
 	// would certainly be grown if the namespace were not skipped.
 	doubleNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		GenerateName: "two-quota-ns-",
-		Labels:       map[string]string{"resource-operator/managed": "true"},
+		Labels:       map[string]string{testManagedLabelKey: testManagedLabelValue},
 	}}
 	mustCreate(t, doubleNS)
 
 	for _, name := range []string{"compute-a", "compute-b"} {
 		rq := &corev1.ResourceQuota{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: doubleNS.Name},
-			Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")}},
+			Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("2")}},
 		}
 		mustCreate(t, rq)
 		rq.Status = corev1.ResourceQuotaStatus{
-			Used: corev1.ResourceList{"requests.cpu": resource.MustParse("1.9")},
-			Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")},
+			Used: corev1.ResourceList{testRequestsCPU: resource.MustParse("1.9")},
+			Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("2")},
 		}
 		if err := k8sClient.Status().Update(ctx, rq); err != nil {
 			t.Fatalf("updating status of %s: %v", name, err)
@@ -351,7 +348,7 @@ defaultMinFloorRatio: "0.1"
 	r := newTestReconciler(rec)
 
 	// (a) The skip must not fail the whole reconcile.
-	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: globalReconcileName}}); err != nil {
 		t.Fatalf("a namespace with an unexpected ResourceQuota count must not error the reconcile, got: %v", err)
 	}
 	events := drainEvents(t, rec)
@@ -364,7 +361,7 @@ defaultMinFloorRatio: "0.1"
 		if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: doubleNS.Name}, &got); err != nil {
 			t.Fatalf("getting %s: %v", name, err)
 		}
-		hard := got.Spec.Hard["requests.cpu"]
+		hard := got.Spec.Hard[testRequestsCPU]
 		if hard.AsApproximateFloat64() != 2.0 {
 			t.Fatalf("%s/%s should have been skipped, but its hard limit changed to %v",
 				doubleNS.Name, name, hard.String())
@@ -383,46 +380,37 @@ defaultMinFloorRatio: "0.1"
 }
 
 func TestReconcile_ReclaimsFromIdleRespectingFloor(t *testing.T) {
-	configYAML := `
-managedLabelKey: "resource-operator/managed"
-poolNamespace: "` + testConfigNamespace + `"
-poolQuotaName: "cluster-pool"
-resources: ["requests.cpu"]
-highThreshold: "0.9"
-lowThreshold: "0.3"
-defaultMinFloorRatio: "0.1"
-`
-	setupBaseFixtures(t, configYAML)
+	setupBaseFixtures(t)
 	ctx := context.Background()
 
 	hungryNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		GenerateName: "hungry-ns-", Labels: map[string]string{"resource-operator/managed": "true"},
+		GenerateName: "hungry-ns-", Labels: map[string]string{testManagedLabelKey: testManagedLabelValue},
 	}}
 	idleNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		GenerateName: "idle-ns-", Labels: map[string]string{"resource-operator/managed": "true"},
+		GenerateName: "idle-ns-", Labels: map[string]string{testManagedLabelKey: testManagedLabelValue},
 		Annotations: map[string]string{"resource-operator/min-floor.requests.cpu": "1.9"},
 	}}
 	mustCreate(t, hungryNS)
 	mustCreate(t, idleNS)
 
 	hungryRQ := &corev1.ResourceQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: hungryNS.Name},
-		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("3")}},
+		ObjectMeta: metav1.ObjectMeta{Name: testComputeQuotaName, Namespace: hungryNS.Name},
+		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("3")}},
 	}
 	idleRQ := &corev1.ResourceQuota{
-		ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: idleNS.Name},
-		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")}},
+		ObjectMeta: metav1.ObjectMeta{Name: testComputeQuotaName, Namespace: idleNS.Name},
+		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("2")}},
 	}
 	mustCreate(t, hungryRQ)
 	mustCreate(t, idleRQ)
 
 	hungryRQ.Status = corev1.ResourceQuotaStatus{
-		Used: corev1.ResourceList{"requests.cpu": resource.MustParse("2.85")},
-		Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("3")},
+		Used: corev1.ResourceList{testRequestsCPU: resource.MustParse("2.85")},
+		Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("3")},
 	}
 	idleRQ.Status = corev1.ResourceQuotaStatus{
-		Used: corev1.ResourceList{"requests.cpu": resource.MustParse("0.1")},
-		Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")},
+		Used: corev1.ResourceList{testRequestsCPU: resource.MustParse("0.1")},
+		Hard: corev1.ResourceList{testRequestsCPU: resource.MustParse("2")},
 	}
 	if err := k8sClient.Status().Update(ctx, hungryRQ); err != nil {
 		t.Fatalf("updating hungry status: %v", err)
@@ -438,21 +426,21 @@ defaultMinFloorRatio: "0.1"
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "cluster-pool", Namespace: testConfigNamespace}, &poolRQ); err != nil {
 		t.Fatalf("getting pool RQ: %v", err)
 	}
-	poolRQ.Spec.Hard["requests.cpu"] = resource.MustParse("5")
+	poolRQ.Spec.Hard[testRequestsCPU] = resource.MustParse("5")
 	if err := k8sClient.Update(ctx, &poolRQ); err != nil {
 		t.Fatalf("updating pool RQ: %v", err)
 	}
 
 	r := newTestReconciler(newFakeRecorder())
-	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: globalReconcileName}}); err != nil {
 		t.Fatalf("reconcile error: %v", err)
 	}
 
 	var updatedIdle corev1.ResourceQuota
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "compute", Namespace: idleNS.Name}, &updatedIdle); err != nil {
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: testComputeQuotaName, Namespace: idleNS.Name}, &updatedIdle); err != nil {
 		t.Fatalf("getting idle RQ: %v", err)
 	}
-	newHard := updatedIdle.Spec.Hard["requests.cpu"]
+	newHard := updatedIdle.Spec.Hard[testRequestsCPU]
 	if newHard.AsApproximateFloat64() < 1.899 {
 		t.Fatalf("idle should not be reclaimed below its floor 1.9, got %v", newHard.String())
 	}
@@ -488,7 +476,7 @@ defaultMinFloorRatio: "0.1"
 	)
 
 	r := newTestReconciler(newFakeRecorder())
-	_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}})
+	_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: globalReconcileName}})
 	if err == nil {
 		t.Fatalf("expected an error when the pool ResourceQuota is missing")
 	}
