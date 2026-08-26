@@ -25,10 +25,13 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -59,7 +62,13 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
+	var configNamespace string
 	var tlsOpts []func(*tls.Config)
+	flag.StringVar(&configNamespace, "config-namespace", "",
+		"Namespace holding the operator's own configuration ConfigMap and the namespace its ConfigMap "+
+			"informer cache is scoped to. Defaults to the manager's own namespace, read from the "+
+			"POD_NAMESPACE environment variable or the in-cluster serviceaccount namespace file. "+
+			"Required when running out of cluster.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -155,6 +164,17 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
+	// Resolve the operator's own namespace BEFORE building the manager: it
+	// determines both where the config ConfigMap is read from and how far the
+	// ConfigMap informer cache reaches. Failing here is correct — a manager
+	// that cannot locate its own config would only error-loop forever.
+	configNamespace, err := controller.ResolveConfigNamespace(configNamespace)
+	if err != nil {
+		setupLog.Error(err, "Failed to resolve the operator's own namespace")
+		os.Exit(1)
+	}
+	setupLog.Info("Resolved operator config namespace", "namespace", configNamespace)
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
@@ -162,6 +182,19 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "0d832938.resource-operator.io",
+		// Scope the ConfigMap informer to the operator's own namespace. The
+		// controller watches ConfigMaps only to notice edits to ONE object;
+		// without this, the manager LISTs and WATCHes every ConfigMap in the
+		// cluster and caches them all. ResourceQuotas and Namespaces are
+		// deliberately left cluster-scoped — the operator genuinely needs
+		// those everywhere.
+		Cache: cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.ConfigMap{}: {
+					Namespaces: map[string]cache.Config{configNamespace: {}},
+				},
+			},
+		},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
@@ -180,8 +213,9 @@ func main() {
 	}
 
 	r := &controller.PoolReconciler{
-		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("resource-operator"),
+		Client:          mgr.GetClient(),
+		Recorder:        mgr.GetEventRecorderFor("resource-operator"),
+		ConfigNamespace: configNamespace,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Pool")

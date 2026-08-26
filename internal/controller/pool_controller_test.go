@@ -17,6 +17,23 @@ import (
 	"resource-operator/internal/poolconfig"
 )
 
+// testConfigNamespace stands in for the operator's own namespace. In a real
+// deployment PoolReconciler.ConfigNamespace is resolved from the manager's
+// own Pod (see ResolveConfigNamespace); tests set the field explicitly, which
+// is exactly the point of the field replacing a package-level constant.
+const testConfigNamespace = "resource-operator-system"
+
+// newTestReconciler builds a PoolReconciler wired to the shared envtest
+// client and the given recorder, with ConfigNamespace pointed at the
+// fixtures every test in this package sets up.
+func newTestReconciler(rec record.EventRecorder) *PoolReconciler {
+	return &PoolReconciler{
+		Client:          k8sClient,
+		Recorder:        rec,
+		ConfigNamespace: testConfigNamespace,
+	}
+}
+
 // mustCreate creates a test-unique object and registers cleanup to delete it
 // when the test ends. All tests in this package share ONE envtest API server
 // (via TestMain), so without cleanup an object created by one test would
@@ -52,7 +69,7 @@ func mustCreate(t *testing.T, obj client.Object) {
 }
 
 // mustCreateOrUpdate is used for the shared system-namespace fixtures
-// (ConfigMapNamespace/ConfigMapName/pool ResourceQuota) that every test in
+// (testConfigNamespace/ConfigMapName/pool ResourceQuota) that every test in
 // this package reuses by fixed name against the one envtest API server —
 // plain Create would fail with AlreadyExists from the second test onward.
 func mustCreateOrUpdate(t *testing.T, obj client.Object, mutate func(client.Object)) {
@@ -78,11 +95,11 @@ func mustCreateOrUpdate(t *testing.T, obj client.Object, mutate func(client.Obje
 func setupBaseFixtures(t *testing.T, configYAML string) {
 	t.Helper()
 
-	mustCreateOrUpdate(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ConfigMapNamespace}}, func(client.Object) {})
+	mustCreateOrUpdate(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testConfigNamespace}}, func(client.Object) {})
 
 	mustCreateOrUpdate(t,
 		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: ConfigMapName, Namespace: ConfigMapNamespace},
+			ObjectMeta: metav1.ObjectMeta{Name: ConfigMapName, Namespace: testConfigNamespace},
 			Data:       map[string]string{poolconfig.ConfigMapKey: configYAML},
 		},
 		func(o client.Object) {
@@ -92,7 +109,7 @@ func setupBaseFixtures(t *testing.T, configYAML string) {
 
 	mustCreateOrUpdate(t,
 		&corev1.ResourceQuota{
-			ObjectMeta: metav1.ObjectMeta{Name: "cluster-pool", Namespace: ConfigMapNamespace},
+			ObjectMeta: metav1.ObjectMeta{Name: "cluster-pool", Namespace: testConfigNamespace},
 			Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
 				"requests.cpu": resource.MustParse("10"),
 			}},
@@ -106,7 +123,7 @@ func setupBaseFixtures(t *testing.T, configYAML string) {
 func TestReconcile_GrowsFromBuffer(t *testing.T) {
 	configYAML := `
 managedLabelKey: "resource-operator/managed"
-poolNamespace: "` + ConfigMapNamespace + `"
+poolNamespace: "` + testConfigNamespace + `"
 poolQuotaName: "cluster-pool"
 resources: ["requests.cpu"]
 highThreshold: "0.9"
@@ -135,7 +152,7 @@ defaultMinFloorRatio: "0.1"
 		t.Fatalf("updating status: %v", err)
 	}
 
-	r := &PoolReconciler{Client: k8sClient, Recorder: record.NewFakeRecorder(50)}
+	r := newTestReconciler(record.NewFakeRecorder(50))
 	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
 		t.Fatalf("reconcile error: %v", err)
 	}
@@ -153,7 +170,7 @@ defaultMinFloorRatio: "0.1"
 func TestReconcile_ReclaimsFromIdleRespectingFloor(t *testing.T) {
 	configYAML := `
 managedLabelKey: "resource-operator/managed"
-poolNamespace: "` + ConfigMapNamespace + `"
+poolNamespace: "` + testConfigNamespace + `"
 poolQuotaName: "cluster-pool"
 resources: ["requests.cpu"]
 highThreshold: "0.9"
@@ -203,7 +220,7 @@ defaultMinFloorRatio: "0.1"
 	// by namespaces having only these two RQs contributing to sumHard, so
 	// override the pool RQ to make the buffer tight enough to force reclaim.
 	var poolRQ corev1.ResourceQuota
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "cluster-pool", Namespace: ConfigMapNamespace}, &poolRQ); err != nil {
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "cluster-pool", Namespace: testConfigNamespace}, &poolRQ); err != nil {
 		t.Fatalf("getting pool RQ: %v", err)
 	}
 	poolRQ.Spec.Hard["requests.cpu"] = resource.MustParse("5")
@@ -211,7 +228,7 @@ defaultMinFloorRatio: "0.1"
 		t.Fatalf("updating pool RQ: %v", err)
 	}
 
-	r := &PoolReconciler{Client: k8sClient, Recorder: record.NewFakeRecorder(50)}
+	r := newTestReconciler(record.NewFakeRecorder(50))
 	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
 		t.Fatalf("reconcile error: %v", err)
 	}
@@ -232,7 +249,7 @@ defaultMinFloorRatio: "0.1"
 func TestReconcile_MissingPoolQuotaReturnsError(t *testing.T) {
 	configYAML := `
 managedLabelKey: "resource-operator/managed"
-poolNamespace: "` + ConfigMapNamespace + `"
+poolNamespace: "` + testConfigNamespace + `"
 poolQuotaName: "does-not-exist"
 resources: ["requests.cpu"]
 highThreshold: "0.9"
@@ -242,12 +259,12 @@ defaultMinFloorRatio: "0.1"
 	// setupBaseFixtures is not used here: it creates a pool ResourceQuota
 	// named "cluster-pool", but this test needs the well-known ConfigMap to
 	// point at a pool name that does NOT exist. mustCreateOrUpdate against
-	// the same fixed ConfigMapNamespace/ConfigMapName keeps this test
+	// the same fixed testConfigNamespace/ConfigMapName keeps this test
 	// independent of whatever other tests in this package ran before it.
-	mustCreateOrUpdate(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ConfigMapNamespace}}, func(client.Object) {})
+	mustCreateOrUpdate(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testConfigNamespace}}, func(client.Object) {})
 	mustCreateOrUpdate(t,
 		&corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{Name: ConfigMapName, Namespace: ConfigMapNamespace},
+			ObjectMeta: metav1.ObjectMeta{Name: ConfigMapName, Namespace: testConfigNamespace},
 			Data:       map[string]string{poolconfig.ConfigMapKey: configYAML},
 		},
 		func(o client.Object) {
@@ -255,7 +272,7 @@ defaultMinFloorRatio: "0.1"
 		},
 	)
 
-	r := &PoolReconciler{Client: k8sClient, Recorder: record.NewFakeRecorder(50)}
+	r := newTestReconciler(record.NewFakeRecorder(50))
 	_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}})
 	if err == nil {
 		t.Fatalf("expected an error when the pool ResourceQuota is missing")

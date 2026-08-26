@@ -21,7 +21,6 @@ import (
 )
 
 const (
-	ConfigMapNamespace  = "resource-operator-system"
 	ConfigMapName       = "resource-operator-config"
 	globalReconcileName = "global-pool"
 )
@@ -29,13 +28,27 @@ const (
 type PoolReconciler struct {
 	client.Client
 	Recorder record.EventRecorder
+
+	// ConfigNamespace is the namespace holding the operator's own
+	// configuration ConfigMap (named ConfigMapName). It is resolved at
+	// startup from the manager's OWN namespace — see ResolveConfigNamespace
+	// — rather than hardcoded here, because the deployed namespace is chosen
+	// by kustomize and this package has no way to know it at compile time.
+	ConfigNamespace string
 }
 
 func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
 	log := ctrl.LoggerFrom(ctx)
 
+	if r.ConfigNamespace == "" {
+		metrics.ReconcileErrorsTotal.Inc()
+		err := errors.New("PoolReconciler.ConfigNamespace is unset")
+		log.Error(err, "cannot locate the operator's own config")
+		return reconcile.Result{}, err
+	}
+
 	var cm corev1.ConfigMap
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ConfigMapNamespace, Name: ConfigMapName}, &cm); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: r.ConfigNamespace, Name: ConfigMapName}, &cm); err != nil {
 		metrics.ReconcileErrorsTotal.Inc()
 		log.Error(err, "loading config")
 		return reconcile.Result{}, fmt.Errorf("loading configmap: %w", err)
