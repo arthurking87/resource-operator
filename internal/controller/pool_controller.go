@@ -60,6 +60,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 
 	state := quota.State{PoolTotal: poolRQ.Spec.Hard}
 	rqByNamespace := map[string]*corev1.ResourceQuota{}
+	var errs []error
 
 	for i := range nsList.Items {
 		ns := nsList.Items[i]
@@ -68,6 +69,8 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		if err := r.List(ctx, &rqList, client.InNamespace(ns.Name)); err != nil {
 			metrics.ReconcileErrorsTotal.Inc()
 			log.Error(err, "listing resourcequotas", "namespace", ns.Name)
+			r.Recorder.Eventf(&ns, corev1.EventTypeWarning, "ResourceQuotaListFailed", "failed to list ResourceQuotas in managed namespace: %v", err)
+			errs = append(errs, fmt.Errorf("listing resourcequotas in namespace %s: %w", ns.Name, err))
 			continue
 		}
 		if len(rqList.Items) != 1 {
@@ -123,7 +126,6 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		r.Recorder.Event(&cm, corev1.EventTypeWarning, "AllocationWarning", w)
 	}
 
-	var errs []error
 	for _, adj := range plan.Adjustments {
 		rq, ok := rqByNamespace[adj.Namespace]
 		if !ok {
@@ -131,6 +133,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		}
 		patch := client.MergeFrom(rq.DeepCopy())
 		updated := rq.DeepCopy()
+		directions := make(map[corev1.ResourceName]string, len(adj.NewHard))
 		for res, newHard := range adj.NewHard {
 			oldHard := updated.Spec.Hard[res]
 			updated.Spec.Hard[res] = newHard
@@ -138,11 +141,14 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 			if quota.QuantityToFloat64(newHard) < quota.QuantityToFloat64(oldHard) {
 				direction = "decrease"
 			}
-			metrics.ReallocationsTotal.WithLabelValues(adj.Namespace, string(res), direction).Inc()
+			directions[res] = direction
 		}
 		if err := r.Patch(ctx, updated, patch); err != nil {
 			errs = append(errs, fmt.Errorf("patching resourcequota %s: %w", adj.Namespace, err))
 			continue
+		}
+		for res, direction := range directions {
+			metrics.ReallocationsTotal.WithLabelValues(adj.Namespace, string(res), direction).Inc()
 		}
 		for _, reason := range adj.Reasons {
 			r.Recorder.Event(updated, corev1.EventTypeNormal, "Reallocated", reason)
