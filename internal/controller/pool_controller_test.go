@@ -3,6 +3,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -22,6 +23,56 @@ import (
 // own Pod (see ResolveConfigNamespace); tests set the field explicitly, which
 // is exactly the point of the field replacing a package-level constant.
 const testConfigNamespace = "resource-operator-system"
+
+// eventBufferSize is deliberately generous. record.FakeRecorder sends on an
+// unbuffered-beyond-its-size channel and BLOCKS once full, which would hang
+// Reconcile rather than fail a test. Namespaces deleted by mustCreate's
+// cleanup never finish terminating under this package's plain
+// envtest.Environment{} (see mustCreate), so every derelict namespace from an
+// earlier test contributes another UnexpectedQuotaCount warning to every
+// later reconcile in the same binary run. The buffer is sized well beyond any
+// plausible accumulation so no test can deadlock on a filling recorder.
+const eventBufferSize = 512
+
+func newFakeRecorder() *record.FakeRecorder {
+	return record.NewFakeRecorder(eventBufferSize)
+}
+
+// drainEvents empties the recorder without blocking. FakeRecorder delivers
+// synchronously inside Event/Eventf, so by the time Reconcile has returned
+// every event it emitted is already queued and a non-blocking read loop sees
+// all of them.
+func drainEvents(t *testing.T, rec *record.FakeRecorder) []string {
+	t.Helper()
+	var events []string
+	for {
+		select {
+		case msg := <-rec.Events:
+			events = append(events, msg)
+		default:
+			return events
+		}
+	}
+}
+
+// hasEvent reports whether any drained event contains all the given
+// substrings. FakeRecorder formats each event as "<type> <reason> <message>"
+// and drops the involved object, so tests match on the message text.
+func hasEvent(events []string, substrings ...string) bool {
+	for _, e := range events {
+		matched := true
+		for _, s := range substrings {
+			if !strings.Contains(e, s) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
 
 // newTestReconciler builds a PoolReconciler wired to the shared envtest
 // client and the given recorder, with ConfigNamespace pointed at the
@@ -152,10 +203,12 @@ defaultMinFloorRatio: "0.1"
 		t.Fatalf("updating status: %v", err)
 	}
 
-	r := newTestReconciler(record.NewFakeRecorder(50))
+	rec := newFakeRecorder()
+	r := newTestReconciler(rec)
 	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
 		t.Fatalf("reconcile error: %v", err)
 	}
+	events := drainEvents(t, rec)
 
 	var updated corev1.ResourceQuota
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "compute", Namespace: teamA.Name}, &updated); err != nil {
@@ -164,6 +217,95 @@ defaultMinFloorRatio: "0.1"
 	newHard := updated.Spec.Hard["requests.cpu"]
 	if newHard.AsApproximateFloat64() <= 2.0 {
 		t.Fatalf("expected requests.cpu hard to grow above 2, got %v", newHard.String())
+	}
+
+	// The spec's Testing Strategy asks for envtest coverage "asserting on
+	// patched ResourceQuota values and emitted Events" — the patch is checked
+	// above, the Event here.
+	if !hasEvent(events, "Normal", "Reallocated", "requests.cpu usage crossed high threshold") {
+		t.Fatalf("expected a Normal Reallocated event explaining the growth, got: %#v", events)
+	}
+}
+
+// TestReconcile_SkipsNamespacesWithUnexpectedQuotaCount covers one of the two
+// named Global Constraints: a managed namespace must contain exactly one
+// ResourceQuota, and anything else is skipped for the round with a Warning
+// Event rather than failing the whole reconcile.
+func TestReconcile_SkipsNamespacesWithUnexpectedQuotaCount(t *testing.T) {
+	configYAML := `
+managedLabelKey: "resource-operator/managed"
+poolNamespace: "` + testConfigNamespace + `"
+poolQuotaName: "cluster-pool"
+resources: ["requests.cpu"]
+highThreshold: "0.9"
+lowThreshold: "0.3"
+defaultMinFloorRatio: "0.1"
+`
+	setupBaseFixtures(t, configYAML)
+	ctx := context.Background()
+
+	// Zero ResourceQuotas.
+	emptyNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		GenerateName: "no-quota-ns-",
+		Labels:       map[string]string{"resource-operator/managed": "true"},
+	}}
+	mustCreate(t, emptyNS)
+
+	// Two ResourceQuotas, both parked well above the high threshold so they
+	// would certainly be grown if the namespace were not skipped.
+	doubleNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		GenerateName: "two-quota-ns-",
+		Labels:       map[string]string{"resource-operator/managed": "true"},
+	}}
+	mustCreate(t, doubleNS)
+
+	for _, name := range []string{"compute-a", "compute-b"} {
+		rq := &corev1.ResourceQuota{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: doubleNS.Name},
+			Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")}},
+		}
+		mustCreate(t, rq)
+		rq.Status = corev1.ResourceQuotaStatus{
+			Used: corev1.ResourceList{"requests.cpu": resource.MustParse("1.9")},
+			Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")},
+		}
+		if err := k8sClient.Status().Update(ctx, rq); err != nil {
+			t.Fatalf("updating status of %s: %v", name, err)
+		}
+	}
+
+	rec := newFakeRecorder()
+	r := newTestReconciler(rec)
+
+	// (a) The skip must not fail the whole reconcile.
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
+		t.Fatalf("a namespace with an unexpected ResourceQuota count must not error the reconcile, got: %v", err)
+	}
+	events := drainEvents(t, rec)
+
+	// (b) Neither namespace was adjusted. The zero-quota namespace has no
+	// object to check, so assert on the two-quota one: both quotas are
+	// untouched at their original hard value.
+	for _, name := range []string{"compute-a", "compute-b"} {
+		var got corev1.ResourceQuota
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: doubleNS.Name}, &got); err != nil {
+			t.Fatalf("getting %s: %v", name, err)
+		}
+		hard := got.Spec.Hard["requests.cpu"]
+		if hard.AsApproximateFloat64() != 2.0 {
+			t.Fatalf("%s/%s should have been skipped, but its hard limit changed to %v",
+				doubleNS.Name, name, hard.String())
+		}
+	}
+
+	// (c) A Warning Event names each skipped namespace and the count found.
+	if !hasEvent(events, "Warning", "UnexpectedQuotaCount", emptyNS.Name, "found 0") {
+		t.Fatalf("expected an UnexpectedQuotaCount warning for %s reporting 0 quotas, got: %#v",
+			emptyNS.Name, events)
+	}
+	if !hasEvent(events, "Warning", "UnexpectedQuotaCount", doubleNS.Name, "found 2") {
+		t.Fatalf("expected an UnexpectedQuotaCount warning for %s reporting 2 quotas, got: %#v",
+			doubleNS.Name, events)
 	}
 }
 
@@ -228,7 +370,7 @@ defaultMinFloorRatio: "0.1"
 		t.Fatalf("updating pool RQ: %v", err)
 	}
 
-	r := newTestReconciler(record.NewFakeRecorder(50))
+	r := newTestReconciler(newFakeRecorder())
 	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
 		t.Fatalf("reconcile error: %v", err)
 	}
@@ -272,7 +414,7 @@ defaultMinFloorRatio: "0.1"
 		},
 	)
 
-	r := newTestReconciler(record.NewFakeRecorder(50))
+	r := newTestReconciler(newFakeRecorder())
 	_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}})
 	if err == nil {
 		t.Fatalf("expected an error when the pool ResourceQuota is missing")

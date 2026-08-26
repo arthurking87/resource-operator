@@ -124,7 +124,12 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 			continue
 		}
 		if len(rqList.Items) != 1 {
-			r.Recorder.Eventf(&ns, corev1.EventTypeWarning, "UnexpectedQuotaCount", "expected exactly 1 ResourceQuota in managed namespace, found %d", len(rqList.Items))
+			// The namespace name is repeated into the message (it is already
+			// the Event's involved object) so the reason is self-describing
+			// in aggregated log/event streams that drop involvedObject.
+			r.Recorder.Eventf(&ns, corev1.EventTypeWarning, "UnexpectedQuotaCount",
+				"managed namespace %s: expected exactly 1 ResourceQuota, found %d — skipping it this round",
+				ns.Name, len(rqList.Items))
 			continue
 		}
 		rq := rqList.Items[0]
