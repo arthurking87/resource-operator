@@ -53,7 +53,12 @@ func ComputePlan(state State, cfg Config) Plan {
 			name string
 			need float64
 		}
+		type reclaimer struct {
+			name        string
+			reclaimable float64
+		}
 		var growers []grower
+		var reclaimers []reclaimer
 
 		for _, ns := range state.Namespaces {
 			hardQ, ok := ns.Hard[res]
@@ -69,10 +74,22 @@ func ComputePlan(state State, cfg Config) Plan {
 				used = QuantityToFloat64(u)
 			}
 			ratio := used / hard
-			if ratio >= cfg.HighThreshold {
+
+			switch {
+			case ratio >= cfg.HighThreshold:
 				targetHard := used / cfg.HighThreshold
 				if need := targetHard - hard; need > 0 {
 					growers = append(growers, grower{ns.Name, need})
+				}
+			case ratio <= cfg.LowThreshold:
+				floor := used // never reclaim below current usage
+				if f, ok := ns.Floor[res]; ok {
+					if fv := QuantityToFloat64(f); fv > floor {
+						floor = fv
+					}
+				}
+				if reclaimable := hard - floor; reclaimable > 0 {
+					reclaimers = append(reclaimers, reclaimer{ns.Name, reclaimable})
 				}
 			}
 		}
@@ -86,12 +103,23 @@ func ComputePlan(state State, cfg Config) Plan {
 			totalNeed += g.need
 		}
 		fromBuffer := math.Min(buffer, totalNeed)
+		remaining := totalNeed - fromBuffer
+
+		totalReclaimable := 0.0
+		for _, r := range reclaimers {
+			totalReclaimable += r.reclaimable
+		}
+		fromReclaim := math.Min(totalReclaimable, remaining)
+
 		satisfaction := 1.0
 		if totalNeed > 0 {
-			satisfaction = fromBuffer / totalNeed
+			satisfaction = (fromBuffer + fromReclaim) / totalNeed
 		}
 		if satisfaction > 1 {
 			satisfaction = 1
+		}
+		if satisfaction < 1 {
+			warnings = append(warnings, fmt.Sprintf("%s: growth demand only %.0f%% satisfied", res, satisfaction*100))
 		}
 
 		for _, g := range growers {
@@ -102,6 +130,19 @@ func ComputePlan(state State, cfg Config) Plan {
 			origHard := QuantityToFloat64(nsByName[g.name].Hard[res])
 			reason := fmt.Sprintf("%s usage crossed high threshold, granted %.3f more (%.0f%% of requested growth)", res, grant, satisfaction*100)
 			set(g.name, res, origHard+grant, reason)
+		}
+
+		if totalReclaimable > 0 && fromReclaim > 0 {
+			reclaimRatio := fromReclaim / totalReclaimable
+			for _, r := range reclaimers {
+				take := r.reclaimable * reclaimRatio
+				if take <= 0 {
+					continue
+				}
+				origHard := QuantityToFloat64(nsByName[r.name].Hard[res])
+				reason := fmt.Sprintf("%s reclaimed %.3f to help fund another namespace's growth", res, take)
+				set(r.name, res, origHard-take, reason)
+			}
 		}
 	}
 

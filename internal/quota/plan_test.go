@@ -65,3 +65,53 @@ func TestComputePlan_GrowsFromBuffer_RealNeed(t *testing.T) {
 		t.Fatalf("expected no warnings, got %v", plan.Warnings)
 	}
 }
+
+func TestComputePlan_ReclaimsWhenBufferInsufficient(t *testing.T) {
+	state := State{
+		PoolTotal: map[corev1.ResourceName]resource.Quantity{
+			"requests.cpu": resource.MustParse("5"),
+		},
+		Namespaces: []NamespaceState{
+			{
+				Name:  "hungry",
+				Used:  map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2.85")},
+				Hard:  map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("3")},
+				Floor: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("0")},
+			},
+			{
+				Name:  "idle",
+				Used:  map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("0.1")},
+				Hard:  map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2")},
+				Floor: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("0")},
+			},
+		},
+	}
+	// pool total 5, allocated 3+2=5, buffer=0. hungry needs 2.85/0.9 - 3 = 0.1667.
+	// idle is at ratio 0.05 <= lowThreshold 0.3, reclaimable = 2 - max(0.1, floor 0) = 1.9.
+	cfg := Config{Resources: []corev1.ResourceName{"requests.cpu"}, HighThreshold: 0.9, LowThreshold: 0.3}
+
+	plan := ComputePlan(state, cfg)
+
+	hungryAdj, ok := findAdjustment(plan, "hungry")
+	if !ok {
+		t.Fatalf("expected hungry to grow")
+	}
+	gotHungry := QuantityToFloat64(hungryAdj.NewHard["requests.cpu"])
+	wantHungry := 2.85 / 0.9
+	if !almostEqual(gotHungry, wantHungry, 0.01) {
+		t.Fatalf("hungry new hard = %v, want ~%v", gotHungry, wantHungry)
+	}
+
+	idleAdj, ok := findAdjustment(plan, "idle")
+	if !ok {
+		t.Fatalf("expected idle to be reclaimed from")
+	}
+	gotIdle := QuantityToFloat64(idleAdj.NewHard["requests.cpu"])
+	wantIdle := 2 - (wantHungry - 3) // hard minus reclaimed amount
+	if !almostEqual(gotIdle, wantIdle, 0.01) {
+		t.Fatalf("idle new hard = %v, want ~%v", gotIdle, wantIdle)
+	}
+	if len(plan.Warnings) != 0 {
+		t.Fatalf("expected demand fully satisfiable, got warnings %v", plan.Warnings)
+	}
+}
