@@ -13,8 +13,8 @@ rules:
   resources: ["namespaces"]
   verbs: ["get", "list", "watch"]
 - apiGroups: [""]
-  resources: ["configmaps"]
-  verbs: ["get", "list", "watch"]
-- apiGroups: [""]
   resources: ["events"]
   verbs: ["create", "patch"]
+# ConfigMap access is deliberately NOT here. The operator reads exactly one
+# ConfigMap, in its own namespace, so it is granted through the namespaced
+# Role in configmap_reader_role.yaml instead of cluster-wide.

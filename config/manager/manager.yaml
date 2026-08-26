@@ -65,6 +65,16 @@ spec:
           - --health-probe-bind-address=:8081
         image: controller:latest
         name: manager
+        env:
+        # The manager reads its own configuration ConfigMap from its own
+        # namespace and scopes its ConfigMap informer cache to it. It can
+        # also fall back to the projected serviceaccount namespace file, but
+        # supplying it explicitly via the downward API keeps it working under
+        # policies that disable serviceaccount token automounting.
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
         ports:
         - containerPort: 8081
           name: health

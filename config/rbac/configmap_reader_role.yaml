@@ -1,0 +1,18 @@
+# The operator reads exactly one ConfigMap — its own configuration object —
+# and it lives in the operator's own namespace. The spec requires ConfigMap
+# access to be scoped to that namespace, so this is a namespaced Role rather
+# than a rule on the cluster-scoped manager-role. The manager's ConfigMap
+# informer cache is scoped to the same namespace (see cmd/main.go), so a
+# cluster-wide grant would also be unusable, not merely excessive.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: configmap-reader-role
+  namespace: system
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch"]
