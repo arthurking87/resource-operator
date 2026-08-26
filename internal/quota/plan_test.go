@@ -179,6 +179,41 @@ func TestComputePlan_NegativeBufferNoGrowth(t *testing.T) {
 	}
 }
 
+func TestComputePlan_NegativeBufferFreezesGrowthEvenWithReclaimCandidate(t *testing.T) {
+	state := State{
+		PoolTotal: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("4")},
+		Namespaces: []NamespaceState{
+			{
+				Name: "hungry",
+				Used: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2.85")},
+				Hard: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("3")},
+			},
+			{
+				Name: "idle",
+				Used: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("0.3")},
+				Hard: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("3")},
+			},
+		},
+	}
+	// pool total 4, allocated 3+3=6 -> buffer = 4-6 = -2 (negative). hungry is a grower
+	// (need ~0.1667) and idle is a reclaim candidate (ratio 0.1 <= lowThreshold 0.3,
+	// reclaimable = 3-0.3 = 2.7). A negative buffer must freeze ALL growth this round,
+	// so hungry must not grow even though idle has plenty to reclaim from.
+	cfg := Config{Resources: []corev1.ResourceName{"requests.cpu"}, HighThreshold: 0.9, LowThreshold: 0.3}
+
+	plan := ComputePlan(state, cfg)
+
+	if len(plan.Warnings) == 0 {
+		t.Fatalf("expected a negative-buffer warning")
+	}
+	if adj, ok := findAdjustment(plan, "hungry"); ok && QuantityToFloat64(adj.NewHard["requests.cpu"]) > 3 {
+		t.Fatalf("hungry should not grow when buffer is negative, even with a reclaim candidate present, got %+v", adj)
+	}
+	if adj, ok := findAdjustment(plan, "idle"); ok {
+		t.Fatalf("idle should not be reclaimed from when no growth is being funded this round, got %+v", adj)
+	}
+}
+
 func TestComputePlan_NoManagedNamespaces(t *testing.T) {
 	state := State{PoolTotal: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("10")}}
 	cfg := Config{Resources: []corev1.ResourceName{"requests.cpu"}, HighThreshold: 0.9, LowThreshold: 0.3}

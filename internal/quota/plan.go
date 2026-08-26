@@ -44,7 +44,8 @@ func ComputePlan(state State, cfg Config) Plan {
 			}
 		}
 		buffer := poolTotal - sumHard
-		if buffer < 0 {
+		bufferWasNegative := buffer < 0
+		if bufferWasNegative {
 			warnings = append(warnings, fmt.Sprintf("%s: pool total %.3f is less than allocated %.3f (negative buffer)", res, poolTotal, sumHard))
 			buffer = 0
 		}
@@ -110,6 +111,13 @@ func ComputePlan(state State, cfg Config) Plan {
 			totalReclaimable += r.reclaimable
 		}
 		fromReclaim := math.Min(totalReclaimable, remaining)
+		if bufferWasNegative {
+			// A negative buffer means the pool is already over-allocated for this
+			// dimension: freeze ALL growth this round (not just the buffer-funded
+			// portion) — reclaiming to fund growth would still grow total allocation
+			// beyond the pool while it's already in deficit.
+			fromReclaim = 0
+		}
 
 		satisfaction := 1.0
 		if totalNeed > 0 {
