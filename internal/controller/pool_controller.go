@@ -148,7 +148,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 			Name:  ns.Name,
 			Used:  rq.Status.Used,
 			Hard:  rq.Spec.Hard,
-			Floor: resolveFloor(ns, rq.Spec.Hard, cfg.DefaultMinFloorRatio),
+			Floor: resolveFloor(log, ns, rq.Spec.Hard, cfg.DefaultMinFloorRatio),
 		}
 		state.Namespaces = append(state.Namespaces, nsState)
 
