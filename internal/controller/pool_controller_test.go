@@ -19,11 +19,28 @@ import (
 
 // mustCreate creates a test-unique object and registers cleanup to delete it
 // when the test ends. All tests in this package share ONE envtest API server
-// (via TestMain), so without cleanup a namespace/ResourceQuota created by one
-// test would still be picked up by another test's label-selector-based
-// Reconcile (Reconcile lists ALL managed namespaces cluster-wide, not scoped
-// to one test), skewing sumHard/buffer math and breaking order-independence
+// (via TestMain), so without cleanup an object created by one test would
+// still be visible to another test's label-selector-based Reconcile
+// (Reconcile lists ALL managed namespaces cluster-wide, not scoped to one
+// test), which could skew sumHard/buffer math and break order-independence
 // under -shuffle=on.
+//
+// The cleanup Delete() completes immediately for namespaced objects like
+// ResourceQuota — a subsequent Get returns NotFound. It does NOT complete
+// for Namespace objects under this package's plain envtest.Environment{}
+// (no kube-controller-manager, hence no namespace-lifecycle controller to
+// clear the finalizer and finish the deletion): a deleted Namespace goes to
+// Terminating and lingers there, still matching label-selector List calls,
+// for the rest of the test binary's run. Namespaces created by this
+// function therefore use GenerateName (see call sites) rather than a fixed
+// Name, so a lingering derelict namespace from an earlier test can never
+// collide with — or be mistaken for — one a later test creates. The tests
+// in this package additionally tolerate a lingering derelict namespace
+// because PoolReconciler.Reconcile skips any managed namespace that doesn't
+// have exactly one ResourceQuota (which cleanup here does successfully
+// remove), so a derelict namespace with no ResourceQuota never contributes
+// to sumHard/buffer math even though it still appears in the namespace
+// list.
 func mustCreate(t *testing.T, obj client.Object) {
 	t.Helper()
 	if err := k8sClient.Create(context.Background(), obj); err != nil {
@@ -100,8 +117,8 @@ defaultMinFloorRatio: "0.1"
 	ctx := context.Background()
 
 	teamA := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name:   "team-a-growth",
-		Labels: map[string]string{"resource-operator/managed": "true"},
+		GenerateName: "team-a-growth-",
+		Labels:       map[string]string{"resource-operator/managed": "true"},
 	}}
 	mustCreate(t, teamA)
 
@@ -147,10 +164,10 @@ defaultMinFloorRatio: "0.1"
 	ctx := context.Background()
 
 	hungryNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name: "hungry-ns", Labels: map[string]string{"resource-operator/managed": "true"},
+		GenerateName: "hungry-ns-", Labels: map[string]string{"resource-operator/managed": "true"},
 	}}
 	idleNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
-		Name: "idle-ns", Labels: map[string]string{"resource-operator/managed": "true"},
+		GenerateName: "idle-ns-", Labels: map[string]string{"resource-operator/managed": "true"},
 		Annotations: map[string]string{"resource-operator/min-floor.requests.cpu": "1.9"},
 	}}
 	mustCreate(t, hungryNS)
