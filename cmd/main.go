@@ -213,8 +213,14 @@ func main() {
 	}
 
 	r := &controller.PoolReconciler{
-		Client:          mgr.GetClient(),
-		Recorder:        mgr.GetEventRecorderFor("resource-operator"),
+		Client: mgr.GetClient(),
+		// GetEventRecorder returns a different type (events.EventRecorder,
+		// a different interface with a different Eventf signature) than
+		// PoolReconciler.Recorder's record.EventRecorder — not a drop-in
+		// replacement, so we keep the deprecated API here. controller-runtime
+		// suppresses this same warning internally for the same reason (e.g.
+		// pkg/leaderelection/leader_election.go, pkg/manager/internal.go).
+		Recorder:        mgr.GetEventRecorderFor("resource-operator"), //nolint:staticcheck
 		ConfigNamespace: configNamespace,
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
