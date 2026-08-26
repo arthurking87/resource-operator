@@ -4,7 +4,7 @@ package quota
 import (
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -112,10 +112,22 @@ func ComputePlan(state State, cfg Config) Plan {
 		}
 		fromReclaim := math.Min(totalReclaimable, remaining)
 		if bufferWasNegative {
-			// A negative buffer means the pool is already over-allocated for this
-			// dimension: freeze ALL growth this round (not just the buffer-funded
-			// portion) — reclaiming to fund growth would still grow total allocation
-			// beyond the pool while it's already in deficit.
+			// A negative buffer means the pool's ledger for this dimension is
+			// already inconsistent: more capacity is handed out than the pool
+			// ResourceQuota says exists. Reclaim-funded growth would in fact be
+			// allocation-neutral (every unit granted is a unit taken, so sumHard
+			// is unchanged) and therefore technically safe. We freeze it anyway:
+			// this is a deliberately conservative choice to refuse ANY allocation
+			// change on a dimension whose ledger is already broken, so an operator
+			// investigating an over-allocation warning sees a frozen, stable
+			// picture rather than allocations still shuffling underneath them.
+			// The freeze lifts by itself as soon as an admin raises the pool total
+			// or lowers a namespace's hard limit.
+			//
+			// Documented deviation: the spec (§Reconcile Algorithm step 2) says
+			// "only reclaim/no-op operations proceed" when the buffer is negative,
+			// which implies reclaim alone should still be allowed. We are strictly
+			// more conservative than that — never less safe.
 			fromReclaim = 0
 		}
 
@@ -154,7 +166,7 @@ func ComputePlan(state State, cfg Config) Plan {
 		}
 	}
 
-	sort.Strings(order)
+	slices.Sort(order)
 	plan := Plan{Warnings: warnings}
 	for _, ns := range order {
 		adj := Adjustment{Namespace: ns, NewHard: map[corev1.ResourceName]resource.Quantity{}, Reasons: reasons[ns]}
