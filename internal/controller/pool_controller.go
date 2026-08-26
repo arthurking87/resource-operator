@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -47,16 +48,30 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		return reconcile.Result{}, err
 	}
 
+	// configRef stands in for the ConfigMap when emitting Events about it.
+	// When the object is missing there is nothing to attach an Event to, so
+	// the reference is built from the coordinates the operator looked up —
+	// the Event still lands under the right name/namespace for `kubectl
+	// describe configmap` and `kubectl get events` to surface.
+	configRef := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: r.ConfigNamespace, Name: ConfigMapName},
+	}
+
 	var cm corev1.ConfigMap
 	if err := r.Get(ctx, types.NamespacedName{Namespace: r.ConfigNamespace, Name: ConfigMapName}, &cm); err != nil {
 		metrics.ReconcileErrorsTotal.Inc()
 		log.Error(err, "loading config")
+		r.Recorder.Eventf(configRef, corev1.EventTypeWarning, "ConfigMapMissing",
+			"cannot load configuration ConfigMap %s/%s: %v", r.ConfigNamespace, ConfigMapName, err)
 		return reconcile.Result{}, fmt.Errorf("loading configmap: %w", err)
 	}
 	cfg, err := poolconfig.Load(&cm)
 	if err != nil {
 		metrics.ReconcileErrorsTotal.Inc()
 		log.Error(err, "invalid config")
+		r.Recorder.Eventf(&cm, corev1.EventTypeWarning, "ConfigMapInvalid",
+			"configuration ConfigMap %s/%s is invalid, no reallocation this round: %v",
+			r.ConfigNamespace, ConfigMapName, err)
 		return reconcile.Result{}, fmt.Errorf("invalid config: %w", err)
 	}
 
@@ -73,12 +88,32 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		return reconcile.Result{}, fmt.Errorf("loading pool resourcequota: %w", err)
 	}
 
+	// Both gauges are fully repopulated below, so reset them here to drop
+	// series for namespaces and dimensions that are no longer managed —
+	// otherwise their last-known values persist for the operator's lifetime
+	// and cardinality grows without bound in a cluster with namespace churn.
+	// This deliberately happens AFTER the config and pool-RQ fetches have
+	// succeeded: a transient config-load error must not blank the dashboards.
+	metrics.NamespaceUsageRatio.Reset()
+	metrics.BufferRemaining.Reset()
+
 	state := quota.State{PoolTotal: poolRQ.Spec.Hard}
 	rqByNamespace := map[string]*corev1.ResourceQuota{}
 	var errs []error
 
 	for i := range nsList.Items {
 		ns := nsList.Items[i]
+
+		// Never manage the pool namespace, even if someone labels it. Its
+		// ResourceQuota is the ledger this whole algorithm is measured
+		// against: counting it into sumHard would guarantee a permanently
+		// negative buffer, and patching it would corrupt the operator's own
+		// source of truth.
+		if ns.Name == cfg.PoolNamespace {
+			log.V(1).Info("skipping the pool namespace: it cannot be a managed namespace",
+				"namespace", ns.Name)
+			continue
+		}
 
 		var rqList corev1.ResourceQuotaList
 		if err := r.List(ctx, &rqList, client.InNamespace(ns.Name)); err != nil {
@@ -95,15 +130,24 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		rq := rqList.Items[0]
 		rqByNamespace[ns.Name] = &rq
 
+		// Allocation ("hard") is read from .spec.hard, usage from
+		// .status.used. The asymmetry is deliberate: .spec.hard is what this
+		// operator itself writes, so it is the authoritative allocation
+		// ledger, and it is where the pool total is already read from.
+		// .status.hard lags .spec.hard until kube-controller-manager's quota
+		// controller catches up after a patch, so reading it would let the
+		// very next reconcile compute a buffer larger than reality and
+		// over-grant. .status.used has no such counterpart in spec — it is
+		// genuinely observed usage — so it stays.
 		nsState := quota.NamespaceState{
 			Name:  ns.Name,
 			Used:  rq.Status.Used,
-			Hard:  rq.Status.Hard,
-			Floor: resolveFloor(ns, rq.Status.Hard, cfg.DefaultMinFloorRatio),
+			Hard:  rq.Spec.Hard,
+			Floor: resolveFloor(ns, rq.Spec.Hard, cfg.DefaultMinFloorRatio),
 		}
 		state.Namespaces = append(state.Namespaces, nsState)
 
-		for res, hard := range rq.Status.Hard {
+		for res, hard := range rq.Spec.Hard {
 			hardF := quota.QuantityToFloat64(hard)
 			if hardF == 0 {
 				continue
@@ -148,15 +192,35 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		}
 		patch := client.MergeFrom(rq.DeepCopy())
 		updated := rq.DeepCopy()
+		if updated.Spec.Hard == nil {
+			updated.Spec.Hard = corev1.ResourceList{}
+		}
 		directions := make(map[corev1.ResourceName]string, len(adj.NewHard))
 		for res, newHard := range adj.NewHard {
 			oldHard := updated.Spec.Hard[res]
+
+			// Drop dimensions whose "new" value is numerically identical to
+			// the current one. Float64ToQuantity rounds to whole milli-units,
+			// so a growth target can land exactly on the existing hard limit
+			// while the namespace stays above HighThreshold — which would
+			// otherwise re-emit the same Patch, Event, and metric increment
+			// on every reconcile, forever, changing nothing.
+			if oldHard.Cmp(newHard) == 0 {
+				continue
+			}
+
 			updated.Spec.Hard[res] = newHard
 			direction := "increase"
 			if quota.QuantityToFloat64(newHard) < quota.QuantityToFloat64(oldHard) {
 				direction = "decrease"
 			}
 			directions[res] = direction
+		}
+		// Every dimension was a no-op: skip the namespace entirely rather
+		// than issuing an empty Patch.
+		if len(directions) == 0 {
+			log.V(1).Info("skipping no-op adjustment", "namespace", adj.Namespace)
+			continue
 		}
 		if err := r.Patch(ctx, updated, patch); err != nil {
 			errs = append(errs, fmt.Errorf("patching resourcequota %s: %w", adj.Namespace, err))
