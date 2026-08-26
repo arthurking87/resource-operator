@@ -17,11 +17,21 @@ import (
 	"resource-operator/internal/poolconfig"
 )
 
+// mustCreate creates a test-unique object and registers cleanup to delete it
+// when the test ends. All tests in this package share ONE envtest API server
+// (via TestMain), so without cleanup a namespace/ResourceQuota created by one
+// test would still be picked up by another test's label-selector-based
+// Reconcile (Reconcile lists ALL managed namespaces cluster-wide, not scoped
+// to one test), skewing sumHard/buffer math and breaking order-independence
+// under -shuffle=on.
 func mustCreate(t *testing.T, obj client.Object) {
 	t.Helper()
 	if err := k8sClient.Create(context.Background(), obj); err != nil {
 		t.Fatalf("creating %T %s: %v", obj, obj.GetName(), err)
 	}
+	t.Cleanup(func() {
+		_ = k8sClient.Delete(context.Background(), obj)
+	})
 }
 
 // mustCreateOrUpdate is used for the shared system-namespace fixtures
@@ -120,5 +130,117 @@ defaultMinFloorRatio: "0.1"
 	newHard := updated.Spec.Hard["requests.cpu"]
 	if newHard.AsApproximateFloat64() <= 2.0 {
 		t.Fatalf("expected requests.cpu hard to grow above 2, got %v", newHard.String())
+	}
+}
+
+func TestReconcile_ReclaimsFromIdleRespectingFloor(t *testing.T) {
+	configYAML := `
+managedLabelKey: "resource-operator/managed"
+poolNamespace: "` + ConfigMapNamespace + `"
+poolQuotaName: "cluster-pool"
+resources: ["requests.cpu"]
+highThreshold: "0.9"
+lowThreshold: "0.3"
+defaultMinFloorRatio: "0.1"
+`
+	setupBaseFixtures(t, configYAML)
+	ctx := context.Background()
+
+	hungryNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "hungry-ns", Labels: map[string]string{"resource-operator/managed": "true"},
+	}}
+	idleNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "idle-ns", Labels: map[string]string{"resource-operator/managed": "true"},
+		Annotations: map[string]string{"resource-operator/min-floor.requests.cpu": "1.9"},
+	}}
+	mustCreate(t, hungryNS)
+	mustCreate(t, idleNS)
+
+	hungryRQ := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: hungryNS.Name},
+		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("3")}},
+	}
+	idleRQ := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: idleNS.Name},
+		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")}},
+	}
+	mustCreate(t, hungryRQ)
+	mustCreate(t, idleRQ)
+
+	hungryRQ.Status = corev1.ResourceQuotaStatus{
+		Used: corev1.ResourceList{"requests.cpu": resource.MustParse("2.85")},
+		Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("3")},
+	}
+	idleRQ.Status = corev1.ResourceQuotaStatus{
+		Used: corev1.ResourceList{"requests.cpu": resource.MustParse("0.1")},
+		Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2")},
+	}
+	if err := k8sClient.Status().Update(ctx, hungryRQ); err != nil {
+		t.Fatalf("updating hungry status: %v", err)
+	}
+	if err := k8sClient.Status().Update(ctx, idleRQ); err != nil {
+		t.Fatalf("updating idle status: %v", err)
+	}
+
+	// pool total 10 (from suite fixture), but this test's pool is scoped
+	// by namespaces having only these two RQs contributing to sumHard, so
+	// override the pool RQ to make the buffer tight enough to force reclaim.
+	var poolRQ corev1.ResourceQuota
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "cluster-pool", Namespace: ConfigMapNamespace}, &poolRQ); err != nil {
+		t.Fatalf("getting pool RQ: %v", err)
+	}
+	poolRQ.Spec.Hard["requests.cpu"] = resource.MustParse("5")
+	if err := k8sClient.Update(ctx, &poolRQ); err != nil {
+		t.Fatalf("updating pool RQ: %v", err)
+	}
+
+	r := &PoolReconciler{Client: k8sClient, Recorder: record.NewFakeRecorder(50)}
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
+		t.Fatalf("reconcile error: %v", err)
+	}
+
+	var updatedIdle corev1.ResourceQuota
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "compute", Namespace: idleNS.Name}, &updatedIdle); err != nil {
+		t.Fatalf("getting idle RQ: %v", err)
+	}
+	newHard := updatedIdle.Spec.Hard["requests.cpu"]
+	if newHard.AsApproximateFloat64() < 1.899 {
+		t.Fatalf("idle should not be reclaimed below its floor 1.9, got %v", newHard.String())
+	}
+	if newHard.AsApproximateFloat64() >= 2.0 {
+		t.Fatalf("idle should have been reclaimed from (< 2), got %v", newHard.String())
+	}
+}
+
+func TestReconcile_MissingPoolQuotaReturnsError(t *testing.T) {
+	configYAML := `
+managedLabelKey: "resource-operator/managed"
+poolNamespace: "` + ConfigMapNamespace + `"
+poolQuotaName: "does-not-exist"
+resources: ["requests.cpu"]
+highThreshold: "0.9"
+lowThreshold: "0.3"
+defaultMinFloorRatio: "0.1"
+`
+	// setupBaseFixtures is not used here: it creates a pool ResourceQuota
+	// named "cluster-pool", but this test needs the well-known ConfigMap to
+	// point at a pool name that does NOT exist. mustCreateOrUpdate against
+	// the same fixed ConfigMapNamespace/ConfigMapName keeps this test
+	// independent of whatever other tests in this package ran before it.
+	mustCreateOrUpdate(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ConfigMapNamespace}}, func(client.Object) {})
+	mustCreateOrUpdate(t,
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: ConfigMapName, Namespace: ConfigMapNamespace},
+			Data:       map[string]string{poolconfig.ConfigMapKey: configYAML},
+		},
+		func(o client.Object) {
+			o.(*corev1.ConfigMap).Data = map[string]string{poolconfig.ConfigMapKey: configYAML}
+		},
+	)
+
+	r := &PoolReconciler{Client: k8sClient, Recorder: record.NewFakeRecorder(50)}
+	_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}})
+	if err == nil {
+		t.Fatalf("expected an error when the pool ResourceQuota is missing")
 	}
 }
