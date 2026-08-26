@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: resource-operator-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: resource-operator-config
+  namespace: resource-operator-system
+data:
+  config.yaml: |
+    managedLabelKey: "resource-operator/managed"
+    poolNamespace: "resource-operator-system"
+    poolQuotaName: "cluster-pool"
+    resources:
+      - "requests.cpu"
+      - "limits.cpu"
+      - "requests.memory"
+      - "limits.memory"
+      - "requests.storage"
+    highThreshold: "0.9"
+    lowThreshold: "0.3"
+    defaultMinFloorRatio: "0.1"
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: cluster-pool
+  namespace: resource-operator-system
+spec:
+  hard:
+    requests.cpu: "100"
+    limits.cpu: "100"
+    requests.memory: 200Gi
+    limits.memory: 200Gi
+    requests.storage: 1000Gi
