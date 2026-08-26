@@ -115,3 +115,77 @@ func TestComputePlan_ReclaimsWhenBufferInsufficient(t *testing.T) {
 		t.Fatalf("expected demand fully satisfiable, got warnings %v", plan.Warnings)
 	}
 }
+
+func TestComputePlan_RespectsFloor(t *testing.T) {
+	state := State{
+		PoolTotal: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("5")},
+		Namespaces: []NamespaceState{
+			{
+				Name: "hungry",
+				Used: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2.85")},
+				Hard: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("3")},
+			},
+			{
+				Name:  "idle",
+				Used:  map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("0.1")},
+				Hard:  map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2")},
+				Floor: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("1.9")},
+			},
+		},
+	}
+	cfg := Config{Resources: []corev1.ResourceName{"requests.cpu"}, HighThreshold: 0.9, LowThreshold: 0.3}
+
+	plan := ComputePlan(state, cfg)
+
+	idleAdj, ok := findAdjustment(plan, "idle")
+	if !ok {
+		t.Fatalf("expected idle to be reclaimed from up to its floor")
+	}
+	got := QuantityToFloat64(idleAdj.NewHard["requests.cpu"])
+	if !almostEqual(got, 1.9, 0.01) {
+		t.Fatalf("idle new hard = %v, want floor 1.9 (reclaimable capped at hard-floor=0.1)", got)
+	}
+	if len(plan.Warnings) == 0 {
+		t.Fatalf("expected a warning: buffer(0) + reclaimable(0.1) < need(~0.1667)")
+	}
+}
+
+func TestComputePlan_NegativeBufferNoGrowth(t *testing.T) {
+	state := State{
+		PoolTotal: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("4")},
+		Namespaces: []NamespaceState{
+			{
+				Name: "over-allocated-but-not-hungry",
+				Used: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("1")},
+				Hard: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("3")},
+			},
+			{
+				Name: "hungry",
+				Used: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2.85")},
+				Hard: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("3")},
+			},
+		},
+	}
+	// allocated 3+3=6 > pool total 4 -> negative buffer.
+	cfg := Config{Resources: []corev1.ResourceName{"requests.cpu"}, HighThreshold: 0.9, LowThreshold: 0.3}
+
+	plan := ComputePlan(state, cfg)
+
+	if len(plan.Warnings) == 0 {
+		t.Fatalf("expected a negative-buffer warning")
+	}
+	if adj, ok := findAdjustment(plan, "hungry"); ok && QuantityToFloat64(adj.NewHard["requests.cpu"]) > 3 {
+		t.Fatalf("hungry should not grow when buffer is negative and no reclaimers exist, got %+v", adj)
+	}
+}
+
+func TestComputePlan_NoManagedNamespaces(t *testing.T) {
+	state := State{PoolTotal: map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("10")}}
+	cfg := Config{Resources: []corev1.ResourceName{"requests.cpu"}, HighThreshold: 0.9, LowThreshold: 0.3}
+
+	plan := ComputePlan(state, cfg)
+
+	if len(plan.Adjustments) != 0 || len(plan.Warnings) != 0 {
+		t.Fatalf("expected empty plan, got %+v", plan)
+	}
+}
