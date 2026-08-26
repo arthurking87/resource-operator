@@ -227,6 +227,79 @@ defaultMinFloorRatio: "0.1"
 	}
 }
 
+// TestReconcile_SuppressesNoOpAdjustment pins the no-op churn fix.
+//
+// Float64ToQuantity rounds to whole milli-units, so a namespace can sit
+// permanently above HighThreshold while its computed growth target rounds
+// back onto its current hard limit. 2111m with 1900m used is exactly such a
+// point: ratio 1.9/2.111 = 0.9000 clears the 0.9 threshold, the target
+// 1.9/0.9 = 2.111111 rounds to 2111m, and the "adjustment" changes nothing.
+// Before the fix this re-issued an identical Patch, Reallocated Event, and
+// ReallocationsTotal increment on every single reconcile, forever.
+func TestReconcile_SuppressesNoOpAdjustment(t *testing.T) {
+	configYAML := `
+managedLabelKey: "resource-operator/managed"
+poolNamespace: "` + testConfigNamespace + `"
+poolQuotaName: "cluster-pool"
+resources: ["requests.cpu"]
+highThreshold: "0.9"
+lowThreshold: "0.3"
+defaultMinFloorRatio: "0.1"
+`
+	setupBaseFixtures(t, configYAML)
+	ctx := context.Background()
+
+	parkedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		GenerateName: "parked-ns-",
+		Labels:       map[string]string{"resource-operator/managed": "true"},
+	}}
+	mustCreate(t, parkedNS)
+
+	rq := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: parkedNS.Name},
+		Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2111m")}},
+	}
+	mustCreate(t, rq)
+	rq.Status = corev1.ResourceQuotaStatus{
+		Used: corev1.ResourceList{"requests.cpu": resource.MustParse("1900m")},
+		Hard: corev1.ResourceList{"requests.cpu": resource.MustParse("2111m")},
+	}
+	if err := k8sClient.Status().Update(ctx, rq); err != nil {
+		t.Fatalf("updating status: %v", err)
+	}
+
+	var before corev1.ResourceQuota
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "compute", Namespace: parkedNS.Name}, &before); err != nil {
+		t.Fatalf("getting RQ before reconcile: %v", err)
+	}
+
+	rec := newFakeRecorder()
+	r := newTestReconciler(rec)
+	if _, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "global-pool"}}); err != nil {
+		t.Fatalf("reconcile error: %v", err)
+	}
+	events := drainEvents(t, rec)
+
+	var after corev1.ResourceQuota
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "compute", Namespace: parkedNS.Name}, &after); err != nil {
+		t.Fatalf("getting RQ after reconcile: %v", err)
+	}
+
+	// An unchanged resourceVersion is direct evidence no Patch was issued —
+	// a stronger claim than merely observing the value is the same.
+	if after.ResourceVersion != before.ResourceVersion {
+		afterHard := after.Spec.Hard["requests.cpu"]
+		t.Fatalf("expected no Patch for a no-op adjustment, but resourceVersion moved %s -> %s (hard is now %v)",
+			before.ResourceVersion, after.ResourceVersion, afterHard.String())
+	}
+	// Only this test's namespace has a ResourceQuota at this point (every
+	// other test's quotas are removed by mustCreate's cleanup), so ANY
+	// Reallocated event here would be the no-op churn.
+	if hasEvent(events, "Reallocated") {
+		t.Fatalf("expected no Reallocated event for a no-op adjustment, got: %#v", events)
+	}
+}
+
 // TestReconcile_SkipsNamespacesWithUnexpectedQuotaCount covers one of the two
 // named Global Constraints: a managed namespace must contain exactly one
 // ResourceQuota, and anything else is skipped for the round with a Warning
