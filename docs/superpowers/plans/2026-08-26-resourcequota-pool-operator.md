@@ -1158,7 +1158,6 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -1307,16 +1306,12 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 	}
 	return reconcile.Result{}, nil
 }
-
-var _ = resource.Quantity{} // silences unused import if resource is only used transitively; remove once resource is referenced directly, if the compiler flags it as unused.
 ```
-
-Note: if `go vet`/the compiler reports `"k8s.io/apimachinery/pkg/api/resource"` as unused after this step (it may already be pulled in transitively through `quota` types used here), delete both the import and the `var _ = resource.Quantity{}` line.
 
 - [ ] **Step 2: Build to catch compile errors**
 
 Run: `go build ./...`
-Expected: succeeds. Fix any import/naming issues surfaced (e.g. remove the `resource` import per the note above if unused).
+Expected: succeeds.
 
 - [ ] **Step 3: Commit**
 
@@ -1756,7 +1751,10 @@ func main() {
 	var metricsAddr string
 	var enableLeaderElection bool
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
+	// Default true: the Global Constraints require leader election enabled
+	// (only one active replica decides), independent of whatever flags the
+	// scaffolded deployment manifest happens to pass.
+	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "Enable leader election for controller manager.")
 	flag.Parse()
 
 	ctrl.SetLogger(ctrl.Log)
