@@ -1,0 +1,43 @@
+// internal/controller/state_test.go
+package controller
+
+import (
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+
+	"resource-operator/internal/quota"
+)
+
+func TestResolveFloor_UsesAnnotationWhenPresent(t *testing.T) {
+	ns := corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-a",
+			Annotations: map[string]string{
+				minFloorAnnotationPrefix + "requests.cpu": "500m",
+			},
+		},
+	}
+	hard := map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2")}
+
+	floor := resolveFloor(ns, hard, 0.1)
+
+	got := quota.QuantityToFloat64(floor["requests.cpu"])
+	if got < 0.499 || got > 0.501 {
+		t.Fatalf("got %v want 0.5 (from annotation)", got)
+	}
+}
+
+func TestResolveFloor_FallsBackToDefaultRatio(t *testing.T) {
+	ns := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-b"}}
+	hard := map[corev1.ResourceName]resource.Quantity{"requests.cpu": resource.MustParse("2")}
+
+	floor := resolveFloor(ns, hard, 0.1)
+
+	got := quota.QuantityToFloat64(floor["requests.cpu"])
+	if got < 0.199 || got > 0.201 {
+		t.Fatalf("got %v want 0.2 (2 * 0.1 default ratio)", got)
+	}
+}
