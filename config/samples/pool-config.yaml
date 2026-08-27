@@ -1,0 +1,54 @@
+# Sample configuration for the ResourceQuota pool operator.
+#
+# The namespace below matches the namespace `make deploy` installs the manager
+# into (config/default/kustomization.yaml derives it from PROJECT's
+# projectName). At runtime the manager reads its config from its OWN namespace
+# — see internal/controller.ResolveConfigNamespace — so if you deploy
+# elsewhere, change every `namespace:` here to match, and set `poolNamespace`
+# to wherever the pool ResourceQuota actually lives.
+#
+# This file is intentionally NOT wired into config/default/kustomization.yaml:
+# that kustomization applies `namePrefix: resourcequota-pool-operator-`, which
+# would rename this ConfigMap away from the fixed name the operator looks up
+# (`resource-operator-config`) and rename the pool ResourceQuota away from
+# `poolQuotaName`. Apply it directly instead:
+#
+#   kubectl apply -f config/samples/pool-config.yaml
+#
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: resourcequota-pool-operator-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: resource-operator-config
+  namespace: resourcequota-pool-operator-system
+data:
+  config.yaml: |
+    managedLabelKey: "resource-operator/managed"
+    poolNamespace: "resourcequota-pool-operator-system"
+    poolQuotaName: "cluster-pool"
+    resources:
+      - "requests.cpu"
+      - "limits.cpu"
+      - "requests.memory"
+      - "limits.memory"
+      - "requests.storage"
+    highThreshold: "0.9"
+    lowThreshold: "0.3"
+    defaultMinFloorRatio: "0.1"
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: cluster-pool
+  namespace: resourcequota-pool-operator-system
+spec:
+  hard:
+    requests.cpu: "100"
+    limits.cpu: "100"
+    requests.memory: 200Gi
+    limits.memory: 200Gi
+    requests.storage: 1000Gi
