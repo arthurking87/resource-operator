@@ -1,0 +1,281 @@
+# ResourceQuota Pool Operator — plain deployment manifest.
+#
+# This is a flattened, no-kustomize equivalent of `kustomize build config/default`
+# (config/manager + config/rbac + config/default, with namePrefix and the
+# HTTPS-metrics patch already baked in). It exists so the deployment shape can
+# be read top-to-bottom without following kustomize layers/patches.
+#
+# config/ remains the source of truth if you change anything (RBAC verbs,
+# resource requests, args, etc.) — regenerate this file with:
+#   bin/kustomize build config/default > deploy.yaml
+#
+# Before applying: replace `controller:latest` below with your actual image
+# (e.g. `controller:kindtest` for a local kind test, or a real registry tag).
+#
+#   kubectl apply -f deploy.yaml
+#   kubectl delete -f deploy.yaml   # to tear down
+
+---
+# 1) Namespace the operator and all its RBAC objects live in.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: resourcequota-pool-operator-system
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+    control-plane: controller-manager
+
+---
+# 2) The identity the controller-manager pod runs as.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: resourcequota-pool-operator-controller-manager
+  namespace: resourcequota-pool-operator-system
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+
+# --- RBAC: what the ServiceAccount above is allowed to do ---
+
+---
+# Namespace-scoped: read its own config ConfigMap (in its own namespace only).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: resourcequota-pool-operator-configmap-reader-role
+  namespace: resourcequota-pool-operator-system
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch"]
+
+---
+# Namespace-scoped: leader election (Lease) + emitting Events.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: resourcequota-pool-operator-leader-election-role
+  namespace: resourcequota-pool-operator-system
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+
+---
+# Cluster-scoped: the actual pool-management work — read/patch ResourceQuota
+# anywhere, read Namespace labels anywhere, emit Events.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: resourcequota-pool-operator-manager-role
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+rules:
+- apiGroups: [""]
+  resources: ["resourcequotas"]
+  verbs: ["get", "list", "watch", "patch", "update"]
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+
+---
+# Cluster-scoped: lets the metrics endpoint authenticate/authorize callers
+# (kube-rbac-proxy-style auth built into controller-runtime's metrics server).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: resourcequota-pool-operator-metrics-auth-role
+rules:
+- apiGroups: ["authentication.k8s.io"]
+  resources: ["tokenreviews"]
+  verbs: ["create"]
+- apiGroups: ["authorization.k8s.io"]
+  resources: ["subjectaccessreviews"]
+  verbs: ["create"]
+
+---
+# Cluster-scoped: grantable to whoever (e.g. Prometheus) needs to scrape /metrics.
+# Not bound to anything by default — attach it to a scraper's ServiceAccount
+# via a ClusterRoleBinding if/when you wire up monitoring.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: resourcequota-pool-operator-metrics-reader
+rules:
+- nonResourceURLs: ["/metrics"]
+  verbs: ["get"]
+
+---
+# --- Bindings: wire the roles above to the ServiceAccount ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: resourcequota-pool-operator-configmap-reader-rolebinding
+  namespace: resourcequota-pool-operator-system
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: resourcequota-pool-operator-configmap-reader-role
+subjects:
+- kind: ServiceAccount
+  name: resourcequota-pool-operator-controller-manager
+  namespace: resourcequota-pool-operator-system
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: resourcequota-pool-operator-leader-election-rolebinding
+  namespace: resourcequota-pool-operator-system
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: resourcequota-pool-operator-leader-election-role
+subjects:
+- kind: ServiceAccount
+  name: resourcequota-pool-operator-controller-manager
+  namespace: resourcequota-pool-operator-system
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: resourcequota-pool-operator-manager-rolebinding
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: resourcequota-pool-operator-manager-role
+subjects:
+- kind: ServiceAccount
+  name: resourcequota-pool-operator-controller-manager
+  namespace: resourcequota-pool-operator-system
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: resourcequota-pool-operator-metrics-auth-rolebinding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: resourcequota-pool-operator-metrics-auth-role
+subjects:
+- kind: ServiceAccount
+  name: resourcequota-pool-operator-controller-manager
+  namespace: resourcequota-pool-operator-system
+
+---
+# 3) Service fronting the manager's HTTPS metrics port (8443).
+apiVersion: v1
+kind: Service
+metadata:
+  name: resourcequota-pool-operator-controller-manager-metrics-service
+  namespace: resourcequota-pool-operator-system
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+    control-plane: controller-manager
+spec:
+  selector:
+    app.kubernetes.io/name: resourcequota-pool-operator
+    control-plane: controller-manager
+  ports:
+  - name: https
+    port: 8443
+    targetPort: 8443
+    protocol: TCP
+
+---
+# 4) The controller-manager Deployment itself — this is what actually runs
+#    internal/controller.PoolReconciler.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: resourcequota-pool-operator-controller-manager
+  namespace: resourcequota-pool-operator-system
+  labels:
+    app.kubernetes.io/name: resourcequota-pool-operator
+    control-plane: controller-manager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: resourcequota-pool-operator
+      control-plane: controller-manager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: resourcequota-pool-operator
+        control-plane: controller-manager
+      annotations:
+        kubectl.kubernetes.io/default-container: manager
+    spec:
+      serviceAccountName: resourcequota-pool-operator-controller-manager
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: manager
+        # Replace with your actual image before applying.
+        image: controller:latest
+        command: ["/manager"]
+        args:
+        - --metrics-bind-address=:8443
+        - --leader-elect
+        - --health-probe-bind-address=:8081
+        env:
+        # Downward API: how the operator finds its OWN namespace at runtime
+        # (see internal/controller.ResolveConfigNamespace) to know where to
+        # read its config ConfigMap and pool ResourceQuota from.
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        ports:
+        - name: health
+          containerPort: 8081
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          initialDelaySeconds: 15
+          periodSeconds: 20
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8081
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 10m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
